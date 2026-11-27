@@ -10,6 +10,8 @@ interface Props {
   /** A self-hosted server's own sync schedule (lib/server-schedule.ts). When set, the
       GitHub token and the auto-sync controls, which only drive GitHub Actions, are hidden. */
   serverSchedule?: string | null;
+  /** Whether auto-sync is provisioned through GitHub Actions on Vercel. */
+  githubActionsEnabled?: boolean;
   autoSyncEnabled: boolean;
   autoSyncInterval: number;
   hrFusionEnabled: boolean;
@@ -118,6 +120,7 @@ export function SettingsForm(p: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+  const [savedMessage, setSavedMessage] = useState("Saved.");
 
   function numOrUndef(s: string): number | undefined {
     const t = s.trim();
@@ -130,6 +133,7 @@ export function SettingsForm(p: Props) {
     e.preventDefault();
     setError(null);
     setSaved(false);
+    setSavedMessage("Saved.");
     setBusy(true);
     try {
       const profile: Record<string, unknown> = {};
@@ -173,6 +177,45 @@ export function SettingsForm(p: Props) {
         setError(data.error ?? `Request failed (${res.status}).`);
         return;
       }
+
+      // Saving auto_sync in /api/settings only persists app_cache. It does not
+      // create or remove the GitHub Actions workflow. On Vercel, explicitly
+      // configure the workflow after the config (and any newly entered PAT)
+      // has been saved.
+      let autoSyncMessage: string | undefined;
+      if (p.githubActionsEnabled && !p.serverSchedule) {
+        const actionUrl = autoSync ? "/api/setup-actions" : "/api/toggle-autosync";
+        const actionBody = autoSync
+          ? { interval }
+          : { enabled: false };
+        const actionRes = await fetch(withBasePath(actionUrl), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(actionBody),
+        });
+        const actionData = (await actionRes.json().catch(() => ({}))) as {
+          ok?: boolean;
+          message?: string;
+          error?: string;
+        };
+        if (!actionRes.ok || !actionData.ok) {
+          setError(
+            `Settings were saved, but auto-sync could not be ${
+              autoSync ? "configured" : "disabled"
+            }: ${actionData.message ?? actionData.error ?? `Request failed (${actionRes.status}).`}`,
+          );
+          return;
+        }
+        autoSyncMessage = actionData.message;
+      }
+
+      setSavedMessage(
+        autoSync && autoSyncMessage
+          ? autoSyncMessage
+          : autoSync
+            ? "Settings saved and auto-sync setup completed."
+            : "Settings saved. Auto-sync is off.",
+      );
       setSaved(true);
       router.refresh();
     } catch (err) {
@@ -348,7 +391,7 @@ export function SettingsForm(p: Props) {
         <button type="submit" disabled={busy} className="rounded-lg bg-teal/20 px-4 py-2 text-sm font-medium text-teal transition-colors hover:bg-teal/30 disabled:opacity-50">
           {busy ? "Saving…" : "Save settings"}
         </button>
-        {saved && <span className="text-xs text-success">Saved.</span>}
+        {saved && <span className="text-xs text-success">{savedMessage}</span>}
         {error && <span className="text-xs text-danger" role="alert">{error}</span>}
       </div>
     </form>
