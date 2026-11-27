@@ -51,14 +51,33 @@ export async function POST(request: Request) {
       const pat = await getGithubPat(sql);
       const repo = getGithubRepo();
       if (enabled) {
-        if (!pat) return NextResponse.json({ ok: false, error: "Auto-sync needs a GitHub token. Add one in Settings, then turn auto-sync on." }, { status: 400 });
+        if (!pat) {
+          return NextResponse.json(
+            { ok: false, error: "Auto-sync needs a GitHub token. Add one in Settings, then turn auto-sync on." },
+            { status: 400 },
+          );
+        }
+        if (!repo) {
+          return NextResponse.json(
+            { ok: false, error: "Auto-sync cannot be configured: GitHub repository is missing. Set GITHUB_REPO to owner/repo." },
+            { status: 400 },
+          );
+        }
         const databaseUrl = resolveDatabaseUrl();
-        if (repo && databaseUrl) {
-          const interval = Number(current.interval_minutes) || 120;
-          actions = await setupGithubActions({ pat, repo, databaseUrl, intervalMinutes: interval });
-          if (!actions.ok) return NextResponse.json({ ok: false, error: actions.message }, { status: 502 });
+        if (!databaseUrl) {
+          return NextResponse.json(
+            { ok: false, error: "Auto-sync cannot be configured: no PostgreSQL URL was found (POSTGRES_URL, DATABASE_URL, STORAGE_URL or NEON_DATABASE_URL)." },
+            { status: 400 },
+          );
+        }
+        const interval = Number(current.interval_minutes) || 120;
+        actions = await setupGithubActions({ pat, repo, databaseUrl, intervalMinutes: interval });
+        if (!actions.ok) {
+          return NextResponse.json({ ok: false, error: actions.message }, { status: 502 });
         }
       } else if (pat && repo) {
+        // Disabling the switch should remove the scheduled workflow when one exists.
+        // A missing workflow is harmless (for example, the first time the user turns it off).
         await disableGithubActions({ pat, repo });
       }
     }
