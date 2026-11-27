@@ -119,56 +119,180 @@ export async function sealSecret(publicKeyB64: string, value: string): Promise<s
 export interface SetupResult { ok: boolean; message: string }
 
 /**
- * Configure auto-sync on the fork: make the repo public, enable Actions, store DATABASE_URL
- * as a repo secret, write .github/workflows/sync.yml, then fire the first sync-trigger.
- * Same calls and order as the Python `_setup_github_actions`.
+ * Configure auto-sync on the fork: enable Actions, store DATABASE_URL
+ * as a repo secret, write .github/workflows/sync.yml, verify it,
+ * then fire the first sync-trigger.
  */
-export async function setupGithubActions(opts: { pat: string; repo: string; databaseUrl: string; intervalMinutes?: number; fetchImpl?: typeof fetch }): Promise<SetupResult> {
+
+export async function setupGithubActions(opts: {
+  pat: string;
+  repo: string;
+  databaseUrl: string;
+  intervalMinutes?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<SetupResult> {
   const interval = opts.intervalMinutes ?? 120;
   const { pat, repo, databaseUrl } = opts;
   const f = opts.fetchImpl ?? fetch;
-  const call = (path: string, init: RequestInit = {}) => f(`https://api.github.com/repos/${repo}${path ? `/${path}` : ""}`, {
-    ...init, headers: { Authorization: `Bearer ${pat}`, Accept: "application/vnd.github+json", "Content-Type": "application/json" }, signal: AbortSignal.timeout(10_000),
-  });
+
+  const call = (path: string, init: RequestInit = {}) =>
+    f(`https://api.github.com/repos/${repo}${path ? `/${path}` : ""}`, {
+      ...init,
+      headers: {
+        Authorization: `Bearer ${pat}`,
+        Accept: "application/vnd.github+json",
+        "Content-Type": "application/json",
+        ...(init.headers ?? {}),
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+
   try {
-    const [, actions, pk, wf] = await Promise.all([
-      call("", { method: "PATCH", body: JSON.stringify({ private: false }) }),
-      call("actions/permissions", { method: "PUT", body: JSON.stringify({ enabled: true }) }),
+    // 1. Enable GitHub Actions and retrieve the repository public key.
+    const [actions, pk, wf] = await Promise.all([
+      call("actions/permissions", {
+        method: "PUT",
+        body: JSON.stringify({ enabled: true }),
+      }),
       call("actions/secrets/public-key"),
       call(WF_PATH),
     ]);
-    if (![200, 204].includes(actions.status)) return { ok: false, message: `Failed to enable Actions: HTTP ${actions.status}` };
-    if (!pk.ok) return { ok: false, message: `Failed to get repo public key: HTTP ${pk.status}` };
-    const pkData = (await pk.json()) as { key: string; key_id: string };
+
+    if (![200, 204].includes(actions.status)) {
+      return {
+        ok: false,
+        message: `Failed to enable GitHub Actions: HTTP ${actions.status}`,
+      };
+    }
+
+    if (!pk.ok) {
+      return {
+        ok: false,
+        message: `Failed to get repository public key: HTTP ${pk.status}`,
+      };
+    }
+
+    // 2. Check existing workflow before updating it.
+    let sha: string | undefined;
+
+    if (wf.status === 200) {
+      const existing = (await wf.json()) as { sha?: string };
+      sha = existing.sha;
+
+      if (!sha) {
+        return {
+          ok: false,
+          message: "Existing workflow found, but GitHub did not return its SHA.",
+        };
+      }
+    } else if (wf.status !== 404) {
+      return {
+        ok: false,
+        message: `Failed to check existing workflow: HTTP ${wf.status}`,
+      };
+    }
+
+    // 3. Encrypt DATABASE_URL using GitHub's public key.
+    const pkData = (await pk.json()) as {
+      key: string;
+      key_id: string;
+    };
+
     const encrypted = await sealSecret(pkData.key, databaseUrl);
+
+    // 4. Create or update the workflow.
     const payload: Record<string, string> = {
       message: `feat: auto-sync every ${formatIntervalLabel(interval)}`,
-      content: Buffer.from(buildSyncWorkflowYaml(interval), "utf8").toString("base64"),
+      content: Buffer.from(
+        buildSyncWorkflowYaml(interval),
+        "utf8",
+      ).toString("base64"),
     };
-    if (wf.status === 200) { const j = (await wf.json()) as { sha?: string }; if (j.sha) payload.sha = j.sha; }
-    const [secret] = await Promise.all([
-      call("actions/secrets/DATABASE_URL", { method: "PUT", body: JSON.stringify({ encrypted_value: encrypted, key_id: pkData.key_id }) }),
-      call(WF_PATH, { method: "PUT", body: JSON.stringify(payload) }),
+
+    if (sha) {
+      payload.sha = sha;
+    }
+
+    // 5. Save the secret and workflow.
+    const [secret, workflow] = await Promise.all([
+      call("actions/secrets/DATABASE_URL", {
+        method: "PUT",
+        body: JSON.stringify({
+          encrypted_value: encrypted,
+          key_id: pkData.key_id,
+        }),
+      }),
+      call(WF_PATH, {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }),
     ]);
-    if (![200, 201, 204].includes(secret.status)) return { ok: false, message: `Failed to set DATABASE_URL secret: HTTP ${secret.status}` };
-    void call("dispatches", { method: "POST", body: JSON.stringify({ event_type: "sync-trigger" }) }).catch(() => undefined);
-    return { ok: true, message: `Auto-sync enabled! Workouts will sync every ${formatIntervalLabel(interval)}.` };
+
+    if (![201, 204].includes(secret.status) && secret.status !== 200) {
+      return {
+        ok: false,
+        message: `Failed to save DATABASE_URL: HTTP ${secret.status}`,
+      };
+    }
+
+    if (![200, 201].includes(workflow.status)) {
+      const detail = await workflow.text();
+      return {
+        ok: false,
+        message: `Failed to create sync.yml: HTTP ${workflow.status}. ${detail}`,
+      };
+    }
+
+    // 6. Verify that GitHub actually stored the workflow.
+    const verify = await call(WF_PATH);
+
+    if (!verify.ok) {
+      return {
+        ok: false,
+        message: `Workflow verification failed: HTTP ${verify.status}`,
+      };
+    }
+
+    const verified = (await verify.json()) as {
+      name?: string;
+      path?: string;
+    };
+
+    if (verified.path !== ".github/workflows/sync.yml") {
+      return {
+        ok: false,
+        message: "GitHub returned an unexpected workflow path.",
+      };
+    }
+
+    // 7. Trigger an initial sync.
+    const dispatch = await call("dispatches", {
+      method: "POST",
+      body: JSON.stringify({ event_type: "sync-trigger" }),
+    });
+
+    if (!dispatch.ok) {
+      return {
+        ok: true,
+        message:
+          `Workflow installed and verified. Initial sync trigger failed ` +
+          `(HTTP ${dispatch.status}); scheduled sync remains configured.`,
+      };
+    }
+
+    return {
+      ok: true,
+      message:
+        `Auto-sync successfully configured! ` +
+        `Workouts will sync every ${formatIntervalLabel(interval)}.`,
+    };
   } catch (e) {
-    return { ok: false, message: `Failed to set up auto-sync: ${(e as Error).message}` };
+    return {
+      ok: false,
+      message: `Failed to configure auto-sync: ${
+        e instanceof Error ? e.message : String(e)
+      }`,
+    };
   }
 }
 
-/** Disable: delete the workflow file from the fork (best effort, like the Python side). */
-export async function disableGithubActions(opts: { pat: string; repo: string; fetchImpl?: typeof fetch }): Promise<boolean> {
-  const f = opts.fetchImpl ?? fetch;
-  const call = (path: string, init: RequestInit = {}) => f(`https://api.github.com/repos/${opts.repo}${path ? `/${path}` : ""}`, {
-    ...init, headers: { Authorization: `Bearer ${opts.pat}`, Accept: "application/vnd.github+json", "Content-Type": "application/json" }, signal: AbortSignal.timeout(10_000),
-  });
-  try {
-    const wf = await call(WF_PATH);
-    if (wf.status !== 200) return false;
-    const { sha } = (await wf.json()) as { sha?: string };
-    const del = await call(WF_PATH, { method: "DELETE", body: JSON.stringify({ message: "disable auto-sync", sha }) });
-    return del.ok;
-  } catch { return false; }
-}
