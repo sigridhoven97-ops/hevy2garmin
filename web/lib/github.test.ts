@@ -49,7 +49,15 @@ function fakeGithub(overrides: Partial<Record<string, (init?: RequestInit) => Re
     if (key === "PATCH o/r") return new Response("{}", { status: 200 });
     if (key === "PUT o/r/actions/permissions") return new Response(null, { status: 204 });
     if (key === "GET o/r/actions/secrets/public-key") return new Response(JSON.stringify({ key: kp.pub, key_id: "k1" }), { status: 200 });
-    if (key === "GET o/r/contents/.github/workflows/sync.yml") return new Response(JSON.stringify({ sha: "abc" }), { status: 200 });
+    if (key === "GET o/r/contents/.github/workflows/sync.yml") {
+  return new Response(
+    JSON.stringify({
+      sha: "abc",
+      path: ".github/workflows/sync.yml",
+    }),
+    { status: 200 },
+  );
+}
     if (key === "PUT o/r/actions/secrets/DATABASE_URL") return new Response(null, { status: 201 });
     if (key === "PUT o/r/contents/.github/workflows/sync.yml") return new Response("{}", { status: 200 });
     if (key === "POST o/r/dispatches") return new Response(null, { status: 204 });
