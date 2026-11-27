@@ -219,6 +219,7 @@ export default async function SettingsPage() {
         <SettingsForm
           githubTokenSet={data.platforms.some((r) => r.platform === "github" && r.status === "active")}
           serverSchedule={serverSyncSchedule()}
+          githubActionsEnabled={Boolean(process.env.VERCEL)}
           autoSyncEnabled={Boolean(autoSync.enabled)}
           autoSyncInterval={Number(autoSync.interval_minutes) || 120}
           hrFusionEnabled={hrFusion.enabled == null ? true : Boolean(hrFusion.enabled)}
