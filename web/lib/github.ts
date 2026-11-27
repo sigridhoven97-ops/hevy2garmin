@@ -296,3 +296,43 @@ export async function setupGithubActions(opts: {
   }
 }
 
+/** Disable: delete the workflow file from the fork. */
+export async function disableGithubActions(opts: {
+  pat: string;
+  repo: string;
+  fetchImpl?: typeof fetch;
+}): Promise<boolean> {
+  const f = opts.fetchImpl ?? fetch;
+
+  const call = (path: string, init: RequestInit = {}) =>
+    f(`https://api.github.com/repos/${opts.repo}${path ? `/${path}` : ""}`, {
+      ...init,
+      headers: {
+        Authorization: `Bearer ${opts.pat}`,
+        Accept: "application/vnd.github+json",
+        "Content-Type": "application/json",
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+
+  try {
+    const wf = await call("contents/.github/workflows/sync.yml");
+
+    if (wf.status !== 200) return false;
+
+    const { sha } = (await wf.json()) as { sha?: string };
+    if (!sha) return false;
+
+    const del = await call("contents/.github/workflows/sync.yml", {
+      method: "DELETE",
+      body: JSON.stringify({
+        message: "disable auto-sync",
+        sha,
+      }),
+    });
+
+    return del.ok;
+  } catch {
+    return false;
+  }
+}
